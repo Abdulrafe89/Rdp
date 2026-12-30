@@ -1,0 +1,85 @@
+
+name: Ubuntu GNOME Desktop RDP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu-rdp:
+    name: Start Ubuntu GNOME RDP
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Update package lists
+        run: |
+          sudo apt-get update
+
+      - name: Install Ubuntu GNOME and XRDP
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get install -y \
+            ubuntu-desktop-minimal \
+            gnome-session \
+            xrdp \
+            xorgxrdp \
+            dbus-x11
+
+      - name: Create RDP account
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if [ -z "$RDP_PASSWORD" ]; then
+            echo "Missing RDP_PASSWORD secret"
+            exit 1
+          fi
+
+          sudo useradd -m -s /bin/bash rdpuser
+          printf 'rdpuser:%s\n' "$RDP_PASSWORD" | sudo chpasswd
+          sudo usermod -aG ssl-cert rdpuser
+
+      - name: Configure GNOME session
+        run: |
+          sudo tee /home/rdpuser/.xsession >/dev/null <<'EOF'
+          export XDG_SESSION_TYPE=x11
+          export GNOME_SHELL_SESSION_MODE=ubuntu
+          exec dbus-run-session -- gnome-session --session=ubuntu
+          EOF
+
+          sudo chown rdpuser:rdpuser /home/rdpuser/.xsession
+          sudo chmod 755 /home/rdpuser/.xsession
+
+      - name: Configure and start XRDP
+        run: |
+          sudo sed -i 's/^port=.*/port=3389/' /etc/xrdp/xrdp.ini
+          sudo systemctl enable xrdp
+          sudo systemctl restart xrdp
+          sleep 5
+          sudo systemctl is-active xrdp
+
+      - name: Connect Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          tags: tag:github-actions
+
+      - name: Show RDP connection details
+        run: |
+          echo "=================================="
+          echo " UBUNTU GNOME RDP IS READY"
+          echo "=================================="
+          echo "IP ADDRESS:"
+          tailscale ip -4
+          echo "PORT: 3389"
+          echo "USERNAME: rdpuser"
+          echo "PASSWORD: GitHub RDP_PASSWORD secret"
+          echo "=================================="
+          echo "Keep this workflow running."
+
+      - name: Keep desktop alive
+        run: |
+          sleep 20400
