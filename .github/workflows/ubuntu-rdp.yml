@@ -1,114 +1,93 @@
-name: Ubuntu XFCE Desktop RDP
+name: Ubuntu GNOME RDP
 
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
-  ubuntu-xfce:
-    name: Start Ubuntu XFCE RDP
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
+  ubuntu-rdp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
 
     steps:
-      - name: Set up job
+      - name: Install Ubuntu GNOME and XRDP
+        shell: bash
         run: |
-          echo "Preparing Ubuntu XFCE desktop..."
-
-      - name: Update Ubuntu
-        run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
-
-      - name: Install XFCE, XRDP and diagnostics
-        run: |
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            xfce4 xfce4-terminal xrdp xorgxrdp dbus-x11 \
-            x11-xserver-utils xauth xfonts-base net-tools
-
-      - name: Create RDP User
-        env:
-          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
-        run: |
-          if [ -z "$RDP_PASSWORD" ]; then
-            echo "ERROR: Add the RDP_PASSWORD secret in Settings > Secrets and variables > Actions."
-            exit 1
-          fi
-
-          if ! id rdpuser >/dev/null 2>&1; then
-            sudo useradd -m -s /bin/bash rdpuser
-          fi
-
-          echo "rdpuser:$RDP_PASSWORD" | sudo chpasswd
-          sudo usermod -aG sudo rdpuser
-          sudo install -d -o rdpuser -g rdpuser /home/rdpuser
-
-      - name: Configure XFCE Desktop
-        run: |
-          # Start a clean XFCE session for each XRDP login.
-          sudo tee /home/rdpuser/.xsession >/dev/null <<'EOF'
-          #!/bin/sh
-          unset DBUS_SESSION_BUS_ADDRESS
-          unset XDG_RUNTIME_DIR
-          exec dbus-launch --exit-with-session startxfce4
-          EOF
-
-          sudo chown rdpuser:rdpuser /home/rdpuser/.xsession
-          sudo chmod 755 /home/rdpuser/.xsession
-
-          # Avoid stale Xauthority/session files from a previous connection.
-          sudo rm -f /home/rdpuser/.Xauthority
-          sudo touch /home/rdpuser/.Xauthority
-          sudo chown rdpuser:rdpuser /home/rdpuser/.Xauthority
-          sudo chmod 600 /home/rdpuser/.Xauthority
-
-          # XRDP runs this script as the authenticated desktop user.
-          # Replace the default Xsession launcher to prevent immediate session exit.
-          sudo tee /etc/xrdp/startwm.sh >/dev/null <<'EOF'
-          #!/bin/sh
-          unset DBUS_SESSION_BUS_ADDRESS
-          unset XDG_RUNTIME_DIR
-          exec dbus-launch --exit-with-session startxfce4
-          EOF
-          sudo chmod 755 /etc/xrdp/startwm.sh
-
+            ubuntu-desktop-minimal gnome-session gnome-shell \
+            xrdp dbus-x11 xorgxrdp curl openssl
           sudo adduser xrdp ssl-cert || true
 
-      - name: Configure and start XRDP
+      - name: Create and verify Linux login
+        shell: bash
         run: |
-          sudo sed -i 's/^port=3389/port=3389/' /etc/xrdp/xrdp.ini
-          sudo systemctl enable xrdp
+          set -euo pipefail
+          USERNAME="rdp"
+          PASSWORD="$(openssl rand -hex 12)"
+
+          if ! id "$USERNAME" >/dev/null 2>&1; then
+            sudo useradd --create-home --shell /bin/bash "$USERNAME"
+          fi
+
+          echo "${USERNAME}:${PASSWORD}" | sudo chpasswd
+          sudo usermod -aG sudo "$USERNAME"
+          echo "gnome-session --session=ubuntu" | sudo tee "/home/${USERNAME}/.xsession" >/dev/null
+          sudo chown "$USERNAME:$USERNAME" "/home/${USERNAME}/.xsession"
+          sudo chmod 644 "/home/${USERNAME}/.xsession"
+
+          getent passwd "$USERNAME"
+          sudo passwd -S "$USERNAME"
+
+          {
+            echo "RDP_USERNAME=${USERNAME}"
+            echo "RDP_PASSWORD=${PASSWORD}"
+          } >> "$GITHUB_ENV"
+
+      - name: Start XRDP
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo systemctl enable xrdp || true
           sudo systemctl restart xrdp
-          sudo systemctl restart xrdp-sesman || true
           sleep 3
           sudo systemctl --no-pager --full status xrdp || true
-          sudo ss -lntp | grep ':3389' || true
+          sudo ss -ltnp | grep ':3389'
 
-      - name: Connect Tailscale
-        uses: tailscale/github-action@v4
-        with:
-          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
-          tags: tag:github-actions
-
-      - name: Verify RDP
+      - name: Install and connect Tailscale
+        shell: bash
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
-          echo "Tailscale IPv4:"
-          tailscale ip -4
-          echo "XRDP listener:"
-          sudo ss -lntp | grep ':3389'
-          echo "RDP username: rdpuser"
-          echo "RDP password: the value stored in the RDP_PASSWORD secret"
+          set -euo pipefail
+          if [ -z "${TS_AUTHKEY:-}" ]; then
+            echo "Missing GitHub secret: TAILSCALE_AUTH_KEY"
+            exit 1
+          fi
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscale up --authkey="${TS_AUTHKEY}" \
+            --hostname="ubuntu-gnome-${GITHUB_RUN_ID}"
+          TS_IP="$(sudo tailscale ip -4 | head -n 1)"
+          test -n "$TS_IP"
+          echo "TAILSCALE_IP=${TS_IP}" >> "$GITHUB_ENV"
 
-      - name: Keep Desktop Running
+      - name: Verify RDP and print credentials
+        shell: bash
         run: |
-          echo "Ubuntu XFCE session is active."
-          echo "Connect using the Tailscale IP on port 3389."
-          sleep 20000
+          set -euo pipefail
+          timeout 5 bash -c '</dev/tcp/127.0.0.1/3389'
+          echo "========== UBUNTU GNOME RDP =========="
+          echo "Address:  ${TAILSCALE_IP}"
+          echo "Port:     3389"
+          echo "Username: ${RDP_USERNAME}"
+          echo "Password: ${RDP_PASSWORD}"
+          echo "Desktop:  GNOME"
+          echo "======================================"
 
-      - name: Collect XRDP logs if the workflow fails
-        if: failure()
+      - name: Keep session alive
+        shell: bash
         run: |
-          sudo journalctl -u xrdp -u xrdp-sesman --no-pager -n 200 || true
-          sudo tail -n 200 /var/log/xrdp.log /var/log/xrdp-sesman.log 2>/dev/null || true
+          while true; do
+            echo "[$(date)] Ubuntu GNOME RDP active"
+            sleep 300
+          done
